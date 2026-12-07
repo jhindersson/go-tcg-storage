@@ -2,10 +2,13 @@ package main
 
 import (
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/open-source-firmware/go-tcg-storage/pkg/core"
+	"github.com/open-source-firmware/go-tcg-storage/pkg/core/method"
 	"github.com/open-source-firmware/go-tcg-storage/pkg/core/table"
 	"github.com/open-source-firmware/go-tcg-storage/pkg/core/uid"
 
@@ -60,6 +63,11 @@ type resetSIDcmd struct {
 	SIDPassword string `flag:"" required:"" short:"p" help:"Password to SID authority"`
 }
 
+type revertPsidCmd struct {
+	Device string `flag:"" required:"" short:"d" help:"Path to SED device (e.g. /dev/nvme0)"`
+	PSID   string `flag:"" required:"" short:"p" help:"PSID printed on the device label"`
+}
+
 // cli is the main command line interface struct required by kong command line parser
 var cli struct {
 	InitialSetup           initialSetupCmd           `cmd:"" help:"Take ownership of a given OPAL SSC device"`
@@ -70,6 +78,7 @@ var cli struct {
 	RevertEnterprise       resetDeviceEnterprise     `cmd:"" help:"delete after use"`
 	UnlockEnterprise       unlockEnterprise          `cmd:"" help:"Unlocks global range with BandMaster0"`
 	ResetSID               resetSIDcmd               `cmd:"" help:"Resets the SID PIN to MSID"`
+	RevertPSID             revertPsidCmd             `cmd:"" help:"Revert the TPer using the PSID printed on the device label (CAUTION: lose access to data)"`
 }
 
 // Run executes when the initial-setup command is invoked
@@ -561,4 +570,114 @@ func (r *resetSIDcmd) Run(ctx *context) error {
 	}
 
 	return nil
+}
+
+// psidAuthError marks a failure to authenticate as the PSID authority, as
+// opposed to a failure of the revert itself. The former is not worth retrying.
+type psidAuthError struct {
+	err error
+}
+
+func (e *psidAuthError) Error() string {
+	return fmt.Sprintf("authenticating as PSID failed: %v", e.err)
+}
+
+func (e *psidAuthError) Unwrap() error {
+	return e.err
+}
+
+// revertWith opens a session to the AdminSP, authenticates as the PSID
+// authority and performs the revert using the given method.
+func (r *revertPsidCmd) revertWith(cs *core.ControlSession, revert func(*core.Session) error) error {
+	session, err := cs.NewSession(uid.AdminSP)
+	if err != nil {
+		return fmt.Errorf("failed to open session to AdminSP: %v", err)
+	}
+
+	// On success the TPer aborts the session as part of the revert, so there
+	// is nothing left for us to close.
+	aborted := false
+	defer func() {
+		if !aborted {
+			_ = session.Close()
+		}
+	}()
+
+	// The PSID is used as-is (not hashed) to authenticate as the PSID authority.
+	if err := table.ThisSP_Authenticate(session, uid.AuthorityPSID, []byte(r.PSID)); err != nil {
+		return &psidAuthError{err}
+	}
+
+	if err := revert(session); err != nil {
+		// The TPer closes the session as part of performing the revert, which
+		// is a successful outcome and not an error.
+		if !errors.Is(err, method.ErrTPerClosedSession) {
+			return err
+		}
+	}
+
+	aborted = true
+	return nil
+}
+
+func (r *revertPsidCmd) Run(ctx *context) error {
+	if r.PSID == "" {
+		return fmt.Errorf("empty PSID not allowed")
+	}
+
+	coreObj, err := core.NewCore(r.Device)
+	if err != nil {
+		return fmt.Errorf("NewCore(%s) failed: %v", r.Device, err)
+	}
+
+	comID, _, err := core.FindComID(coreObj.DriveIntf, coreObj.DiskInfo.Level0Discovery)
+	if err != nil {
+		return fmt.Errorf("FindComID() failed: %v", err)
+	}
+
+	// A revert erases the media encryption keys, which can take noticeably
+	// longer than a regular method call, so allow up to 30 seconds for the
+	// response instead of the default one second.
+	cs, err := core.NewControlSession(coreObj.DriveIntf, coreObj.Level0Discovery,
+		core.WithComID(comID), core.WithReceiveTimeout(3000, 10*time.Millisecond))
+	if err != nil {
+		return fmt.Errorf("NewControllSession() failed: %v", err)
+	}
+	defer cs.Close()
+
+	// Opal TPers implement Revert on the AdminSP object. Enterprise SSC TPers
+	// do not, and answer NOT_AUTHORIZED to it; there the TPer is reverted by
+	// invoking RevertSP on ThisSP from a session to the AdminSP. Which of the
+	// two a drive accepts is not always what its protocol level suggests, so
+	// try the likely one first and fall back to the other (sedutil-cli exposes
+	// these as --PSIDrevert and --PSIDrevertAdminSP respectively).
+	attempts := []struct {
+		name   string
+		revert func(*core.Session) error
+	}{
+		{"Revert on AdminSP", table.RevertTPer},
+		{"RevertSP on ThisSP", table.RevertSP},
+	}
+	if cs.ProtocolLevel == core.ProtocolLevelEnterprise {
+		attempts[0], attempts[1] = attempts[1], attempts[0]
+	}
+
+	var errs []error
+	for _, attempt := range attempts {
+		err := r.revertWith(cs, attempt.revert)
+		if err == nil {
+			fmt.Fprintf(os.Stderr, "TPer reverted using %s\n", attempt.name)
+			return nil
+		}
+
+		var authErr *psidAuthError
+		if errors.As(err, &authErr) {
+			return err
+		}
+
+		fmt.Fprintf(os.Stderr, "%s failed: %v\n", attempt.name, err)
+		errs = append(errs, fmt.Errorf("%s: %w", attempt.name, err))
+	}
+
+	return fmt.Errorf("revert failed: %w", errors.Join(errs...))
 }

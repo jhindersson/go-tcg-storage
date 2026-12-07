@@ -9,6 +9,8 @@ This tool provides the following functionalities:
   - Revert the LockingSP and keep the encryption key
 - revert-tper
   - Revert the tper and reset the hard drive to factory state (CAUTION: lose access to data)
+- revert-psid
+  - Revert the tper using the PSID printed on the device label (CAUTION: lose access to data)
 
 ## Build
 Assumed path is the main folder of the repository
@@ -94,6 +96,19 @@ Flags:
 
   -d, --device=STRING            Path to SED device (e.g. /dev/nvme0)
   -b, --band-master-pw=STRING    Password for BandMaster0 authority for configuration, lock and unlock operations.
+```
+
+revert-psid:
+```
+gosedctl revert-psid --device=STRING --psid=STRING
+
+Revert the TPer using the PSID printed on the device label (CAUTION: lose access to data)
+
+Flags:
+  -h, --help                  Show context-sensitive help.
+
+  -d, --device=STRING         Path to SED device (e.g. /dev/nvme0)
+  -p, --psid=STRING            PSID printed on the device label
 ```
 
 ## Roadmap

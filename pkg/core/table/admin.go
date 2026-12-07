@@ -241,3 +241,18 @@ func RevertTPer(s *core.Session) error {
 	}
 	return nil
 }
+
+// RevertSP invokes the RevertSP method on ThisSP.
+//
+// Enterprise SSC TPers do not implement the Revert method on the AdminSP
+// object, so a PSID revert of such a drive is performed by invoking RevertSP
+// on ThisSP from within a session to the AdminSP instead. This is what
+// sedutil-cli does for "--PSIDrevert", while "--PSIDrevertAdminSP" uses
+// RevertTPer above.
+func RevertSP(s *core.Session) error {
+	mc := method.NewMethodCall(uid.InvokeIDThisSP, uid.OpalRevertSP, s.MethodFlags)
+	if _, err := s.ExecuteMethod(mc); err != nil {
+		return err
+	}
+	return nil
+}
